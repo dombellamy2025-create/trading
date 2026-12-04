@@ -47,6 +47,14 @@ class TJRParams:
     tp2_min_r: float = 2.0
     tp2_default_r: float = 3.0
     stop_buffer: float = 0.01            # $ beyond the retrace extreme
+    # Variants (defaults = the rules as described above)
+    shifts: tuple = ("5m BOS", "5m iFVG")  # which 5m shift types count
+    sweep_after_min: int = 0             # ignore sweeps in the first N minutes after the open
+    stop_mode: str = "retrace"           # "retrace" extreme, or "sweep" extreme (wider)
+    min_risk_pct: float = 0.0            # skip setups whose stop is closer than this % of price
+    targets: str = "liquidity"           # "liquidity" (partial then BE) or "fixed" (all out at fixed_r)
+    fixed_r: float = 2.0
+    need_alignment: bool = True          # require the other index to shift too
 
 
 @dataclass
@@ -94,7 +102,8 @@ def swing_lows(low: np.ndarray, n: int) -> np.ndarray:
     return out
 
 
-def shift_down(b5: pd.DataFrame, after: pd.Timestamp, until: pd.Timestamp, n: int):
+def shift_down(b5: pd.DataFrame, after: pd.Timestamp, until: pd.Timestamp, n: int,
+               kinds=("5m BOS", "5m iFVG")):
     """First closed 5m bar in (after, until] that turns bearish. Returns (time, kind) or None.
 
     BOS: close below the latest swing low confirmed before that bar.
@@ -111,11 +120,12 @@ def shift_down(b5: pd.DataFrame, after: pd.Timestamp, until: pd.Timestamp, n: in
             continue
         # latest swing low confirmed by bar k-1 (swing at j needs bars up to j+n <= k-1)
         js = [j for j in range(0, k - n) if sl[j]]
-        if js and cl[k] < lo[js[-1]]:
+        if "5m BOS" in kinds and js and cl[k] < lo[js[-1]]:
             return t, "5m BOS"
-        for j in range(max(2, k - 6), k):
-            if lo[j] > hi[j - 2] and cl[k] < hi[j - 2]:
-                return t, "5m iFVG"
+        if "5m iFVG" in kinds:
+            for j in range(max(2, k - 6), k):
+                if lo[j] > hi[j - 2] and cl[k] < hi[j - 2]:
+                    return t, "5m iFVG"
     return None
 
 
@@ -149,6 +159,8 @@ def find_short(day1: pd.DataFrame, other1: pd.DataFrame, lv_hi: dict[str, float]
     for i, t in enumerate(idx):
         if t + pd.Timedelta(minutes=1) > cutoff:
             break
+        if t < d + pd.Timedelta(hours=9, minutes=30 + p.sweep_after_min):
+            continue
         hit = [(v, nm) for nm, v in lv_hi.items() if hi[i] > v]
         if hit:
             sweep_i, level_name = i, max(hit)[1]
@@ -160,12 +172,12 @@ def find_short(day1: pd.DataFrame, other1: pd.DataFrame, lv_hi: dict[str, float]
 
     # 3. 5m shift on this index, and 4. on the other index, both by the cutoff
     b5 = resample5(day1)
-    s = shift_down(b5, sweep_close - pd.Timedelta(minutes=5), cutoff, p.swing5)
+    s = shift_down(b5, sweep_close - pd.Timedelta(minutes=5), cutoff, p.swing5, p.shifts)
     if s is None:
         return None
     shift_t, shift_kind = s
     o5 = resample5(other1)
-    if shift_down(o5, sweep_close - pd.Timedelta(minutes=20), cutoff, p.swing5) is None:
+    if p.need_alignment and shift_down(o5, sweep_close - pd.Timedelta(minutes=20), cutoff, p.swing5) is None:
         return None
 
     # displacement leg from the sweep to the shift
@@ -204,15 +216,20 @@ def find_short(day1: pd.DataFrame, other1: pd.DataFrame, lv_hi: dict[str, float]
             if i + 1 >= len(after):
                 return None
             entry = float(after["open"].iloc[i + 1])
-            stop = float(a_hi[retrace_i:i + 1].max()) + p.stop_buffer
+            stop = (leg_high if p.stop_mode == "sweep" else float(a_hi[retrace_i:i + 1].max())) + p.stop_buffer
             risk = stop - entry
-            if risk <= 0:
+            if risk <= 0 or risk < abs(entry) * p.min_risk_pct / 100:
                 return None
+            if p.targets == "fixed":
+                tp = entry - p.fixed_r * risk
+                return Setup(-1, sweep_t, level_name, shift_t, shift_kind, a_idx[i + 1],
+                             entry, stop, tp, tp, {"zone": zone, "leg_high": leg_high, "leg_low": leg_low})
             below = sorted({v for v in list(lv_lo.values()) + [leg_low] if v < entry}, reverse=True)
             t1 = [v for v in below if entry - v >= p.tp1_min_r * risk]
             tp1 = t1[0] if t1 else entry - p.tp1_min_r * risk
             t2 = [v for v in below if v < tp1 and entry - v >= p.tp2_min_r * risk]
-            tp2 = t2[0] if t2 else entry - p.tp2_default_r * risk
+            # second target always beyond the first
+            tp2 = t2[0] if t2 else min(entry - p.tp2_default_r * risk, tp1 - p.tp1_min_r * risk)
             return Setup(-1, sweep_t, level_name, shift_t, shift_kind, a_idx[i + 1],
                          entry, stop, tp1, tp2, {"zone": zone, "leg_high": leg_high, "leg_low": leg_low})
     return None
